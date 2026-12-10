@@ -1,81 +1,94 @@
 # Entri
 
-Entri is an event ticketing platform. Organizers create events and sell tickets; attendees browse events, buy tickets, and check in at the door. Payments and organizer payouts run through an in-app wallet backed by IntaSend.
+Entri is a full-stack event ticketing platform. Organizers publish events and sell tickets, attendees pay with M-Pesa, door staff check people in by scanning QR codes, and organizers withdraw their earnings from an in-app wallet.
 
-This is a personal practice project used to work through Angular and Spring Boot patterns — not a production CarePay product.
+## Features
 
-## Stack
+| Feature | How it works |
+| ------- | ------------ |
+| **Event management** | Organizers create events with ticket tiers, categories and images (stored in Firebase Storage). Events move through draft, published and cancelled states. Currency is locked once tickets are sold, and a cancelled event can't be republished. |
+| **Search and discovery** | A public catalogue with filtering built on JPA Specifications. |
+| **Ticket reservations** | Checking out reserves stock under a pessimistic row lock, so two buyers can't oversell the last ticket. A reservation lasts a few minutes. A scheduled job releases expired ones, and ShedLock makes sure only one instance runs it. |
+| **Payments** | M-Pesa checkout through IntaSend. The app never trusts a webhook payload on its own: each webhook needs a challenge secret (compared in constant time), and the payment is re-checked against IntaSend's status API before a reservation is confirmed. A payment that arrives after its reservation expired is still honoured if stock is left. Otherwise the reservation is flagged for a refund. |
+| **Async processing** | Webhooks, ticket issuing, wallet credits and notifications go through RabbitMQ queues. Failed messages go to dead-letter queues and IntaSend retries, so a payment is never silently dropped. |
+| **Wallet and payouts** | Each sale is split between the organizer's wallet and the platform wallet in a ledger of credit and debit transactions. Organizers withdraw to M-Pesa through IntaSend payouts. |
+| **Check-in** | The organizer generates a short check-in code for an event. Door staff enter it in the web app and scan attendees' ticket QR codes with the camera (jsQR). Each ticket can be used only once. |
+| **Notifications** | Ticket confirmations, password resets and similar emails are sent through Novu, driven by queue events. |
+| **Auth and security** | Short-lived JWT access tokens plus opaque refresh tokens that rotate on every use. Refresh tokens are stored hashed, and reusing an old one revokes all of the user's sessions. Access is role-based (organizer, admin), with ownership checks on events, media and check-in codes. |
+| **Analytics** | Organizer and admin dashboards show sales, revenue and attendance. |
+| **Observability** | Spring Actuator with Prometheus metrics. OpenAPI/Swagger docs can be turned on with a flag. |
 
-| Layer    | Tech                                                        |
-| -------- | ------------------------------------------------------------ |
-| Frontend | Angular (`web/`)                                              |
-| Backend  | Spring Boot / Kotlin DSL Gradle build, Java 21 (`api/`)       |
-| Database | MySQL 8.4, schema managed by Liquibase                        |
-| Messaging| RabbitMQ                                                       |
-| Payments | IntaSend                                                        |
-| Notifications | Novu                                                       |
+## Tech stack
 
-## Project layout
+| Layer | Tech |
+| ----- | ---- |
+| Frontend | Angular 21 (standalone components, signals), Angular Material, Tailwind CSS 4, RxJS |
+| Backend | Java 21, Spring Boot 4 (Web MVC, Security, Data JPA, Validation, AMQP), OpenFeign, MapStruct, Lombok |
+| Database | MySQL 8.4, with Liquibase migrations |
+| Messaging | RabbitMQ (direct exchanges, dead-letter queues) |
+| Scheduling | Spring Scheduling + ShedLock |
+| Integrations | IntaSend (M-Pesa payments and payouts), Novu (notifications), Firebase Storage (media) |
+| Infra | Docker Compose, Nginx (web container), Vercel (frontend), Renovate (dependency updates) |
+| Testing | JUnit 5 + Mockito (API), Vitest (web) |
+
+## Architecture
 
 ```
-api/    Spring Boot API (events, tickets, checkout, payments, wallet, users, auth, notifications)
-web/    Angular frontend
-rabbitmq/  RabbitMQ definitions used by docker-compose
+ Angular SPA ──HTTP/JWT──▶ Spring Boot API ──▶ MySQL
+                              │   ▲
+                   publish    ▼   │ consume
+                           RabbitMQ  (payments, tickets, wallet, notifications, DLQs)
+                              │
+          IntaSend (M-Pesa) ◀─┴─▶ Novu · Firebase Storage
 ```
 
-## Prerequisites
+The API is a modular monolith. Each domain has its own package with controller, service, repository, entity, DTO and mapper layers, and domains talk to each other through RabbitMQ events wherever the work can happen asynchronously.
 
-- Node.js + npm (see `web/package.json` for Angular CLI version)
-- Java 21
-- Docker (for RabbitMQ and MySQL)
+## Project structure
+
+```
+api/                     Spring Boot API
+  src/main/java/com/entri/
+    auth/                login, registration, refresh-token rotation, password reset
+    users/               user accounts and roles
+    events/              events, ticket tiers, search specs, reservation-expiry job
+    tickets/             reservations, issued tickets, check-in codes
+    checkout/            checkout flow and payment-result consumer
+    payment/ intasend/   payment gateway abstraction and IntaSend client (Feign)
+    wallet/              organizer/platform wallets, ledger, payouts
+    notification/        Novu integration and notification consumer
+    media/               Firebase Storage uploads
+    analytics/           dashboard metrics
+    rabbitmq/            exchanges, queues, dead-letter routing
+    security/ config/    JWT filter, security config, app config
+  src/main/resources/db/ Liquibase changelogs
+web/                     Angular frontend
+  src/app/
+    features/            auth, events, tickets, check-in, wallet, users, categories, summary, profile
+    layout/              public site and organizer/admin dashboard shells
+    shared/              components, models, services
+rabbitmq/                RabbitMQ definitions loaded by Docker Compose
+docker-compose.yml       local MySQL + RabbitMQ
+```
 
 ## Running locally
 
-1. **Start infrastructure**
-
-   ```bash
-   docker compose up -d
-   ```
-
-   This starts RabbitMQ (management UI on `:15672`) and MySQL 8.4. Requires a `.env` file at the repo root with `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD` set.
-
-2. **Start the API**
-
-   ```bash
-   cd api
-   ./gradlew bootRun --args='--spring.profiles.active=dev'
-   ```
-
-   Runs on `http://localhost:9096`, context path `/api`. The `dev` profile provides local defaults for most settings, but a few values (JWT secret, Novu key, IntaSend keys, Firebase service account) must be supplied as environment variables — see `api/src/main/resources/application.yaml` for the full list of expected variables. Do not commit real secret values; use a local `.env` or exported shell variables.
-
-3. **Start the web app**
-
-   ```bash
-   cd web
-   npm install
-   npm start
-   ```
-
-   Runs on `http://localhost:4200`.
-
-## Useful commands
-
-**API** (from `api/`)
+Prerequisites: Java 21, Node.js, Docker.
 
 ```bash
-./gradlew build        # compile + test
-./gradlew test          # run tests
+# 1. Infrastructure (needs RABBITMQ_USERNAME / RABBITMQ_PASSWORD in a root .env)
+docker compose up -d
+
+# 2. API on http://localhost:9096/api
+cd api && ./gradlew bootRun --args='--spring.profiles.active=dev'
+
+# 3. Web on http://localhost:4200
+cd web && npm install && npm start
 ```
 
-**Web** (from `web/`)
+The API also needs a JWT secret, Novu and IntaSend keys, and a Firebase service account, all supplied as environment variables. See `api/src/main/resources/application.yaml` for the full list. Never commit secrets.
 
 ```bash
-npm test                 # unit tests
-npm run build             # production build
-npm run format             # prettier --write
+cd api && ./gradlew test    # API tests
+cd web && npm test          # web tests
 ```
-
-## Notes
-
-- The API's Firebase service account file and any `.env` files are gitignored — obtain them from whoever manages the project's secrets rather than committing new ones.
-- `docker-compose.yml` pins the RabbitMQ container hostname so its data volume survives recreates; see the inline comment there before changing it.
